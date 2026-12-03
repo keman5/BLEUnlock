@@ -31,9 +31,26 @@ if [[ "$installed_version" =~ ^[0-9]+$ ]] && ((installed_version > project_versi
 fi
 build_version=$((project_version + 1))
 
-signing_settings=("CODE_SIGN_IDENTITY=${BLEUNLOCK_SIGN_IDENTITY:--}")
-if [[ -n "${BLEUNLOCK_SIGN_TEAM:-}" ]]; then
-    signing_settings+=("DEVELOPMENT_TEAM=$BLEUNLOCK_SIGN_TEAM")
+sign_identity="${BLEUNLOCK_SIGN_IDENTITY:-}"
+sign_team="${BLEUNLOCK_SIGN_TEAM:-}"
+if [[ -z "$sign_identity" ]]; then
+    sign_teams="$(security find-identity -v -p codesigning | awk -v team="$sign_team" '
+        /"Developer ID Application: / {
+            sub(/^.*\(/, "")
+            sub(/\)".*$/, "")
+            if (team == "" || $0 == team) print
+        }
+    ' | sort -u)"
+    if [[ -z "$sign_teams" || "$sign_teams" == *$'\n'* ]]; then
+        echo "Select a Developer ID with BLEUNLOCK_SIGN_TEAM or set BLEUNLOCK_SIGN_IDENTITY explicitly." >&2
+        exit 1
+    fi
+    sign_identity="Developer ID Application"
+    sign_team="$sign_teams"
+fi
+signing_settings=("CODE_SIGN_IDENTITY=$sign_identity")
+if [[ -n "$sign_team" ]]; then
+    signing_settings+=("DEVELOPMENT_TEAM=$sign_team")
 fi
 deployment_settings=()
 sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
@@ -50,6 +67,11 @@ built_app="$build_dir/Build/Products/Release/BLEUnlock.app"
 actual_version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$built_app/Contents/Info.plist")"
 [[ "$actual_version" == "$build_version" ]]
 codesign --verify --deep --strict "$built_app"
+signed_team="$(codesign --display --verbose=2 "$built_app" 2>&1 | awk -F= '/^TeamIdentifier=/ { print $2 }')"
+if [[ "$sign_identity" != "-" && ( ! "$signed_team" =~ ^[A-Z0-9]{10}$ || ( -n "$sign_team" && "$signed_team" != "$sign_team" ) ) ]]; then
+    echo "The built app has no stable signing team." >&2
+    exit 1
+fi
 
 install_dir="$(mktemp -d "$(dirname "$destination")/.bleunlock-install.XXXXXX")"
 ditto "$built_app" "$install_dir/BLEUnlock.app"

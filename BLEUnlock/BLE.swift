@@ -1,6 +1,9 @@
 import Foundation
 import CoreBluetooth
 import Accelerate
+import OSLog
+
+let proximityLog = OSLog(subsystem: "jp.sone.BLEUnlock", category: "Proximity")
 
 let DeviceInformation = CBUUID(string:"180A")
 let ManufacturerName = CBUUID(string:"2A29")
@@ -178,7 +181,24 @@ protocol BLEDelegate {
     func bluetoothPowerWarn()
 }
 
+struct WeakSignalDelay {
+    private var startedAt: TimeInterval?
+
+    mutating func update(rssi: Int, average: Int, threshold: Int, now: TimeInterval, delay: TimeInterval) -> Bool {
+        guard rssi < threshold, average < threshold else {
+            startedAt = nil
+            return false
+        }
+        if let startedAt {
+            return now - startedAt >= delay
+        }
+        startedAt = now
+        return false
+    }
+}
+
 class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    private var weakSignalDelay = WeakSignalDelay()
     let UNLOCK_DISABLED = 1
     let LOCK_DISABLED = -100
     var centralMgr : CBCentralManager!
@@ -187,7 +207,6 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var scanMode = false
     var monitoredUUID: UUID?
     var monitoredPeripheral: CBPeripheral?
-    var proximityTimer : Timer?
     var signalTimer: Timer?
     var presence = false
     var lockRSSI = -80
@@ -236,8 +255,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func setPassiveMode(_ mode: Bool) {
         passiveMode = mode
         if passiveMode {
-            activeModeTimer?.invalidate()
-            activeModeTimer = nil
+            resumePassiveMonitoring()
             if let p = monitoredPeripheral {
                 centralMgr.cancelPeripheralConnection(p)
             }
@@ -246,30 +264,47 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func startMonitor(uuid: UUID) {
-        if let p = monitoredPeripheral {
+        if centralMgr.state == .poweredOn, let p = monitoredPeripheral {
             centralMgr.cancelPeripheralConnection(p)
         }
         monitoredUUID = uuid
         lastObservedAt = 0
         lastObservedRSSI = nil
-        proximityTimer?.invalidate()
-        proximityTimer = nil
-        resetSignalTimer()
+        resetSignalHistory()
+        signalTimer?.invalidate()
+        signalTimer = nil
         presence = true
         monitoredPeripheral = nil
+        connectionTimer?.invalidate()
+        connectionTimer = nil
+        resumePassiveMonitoring()
+        connectKnownMonitoredPeripheral()
+    }
+
+    private func resetSignalHistory() {
+        weakSignalDelay = WeakSignalDelay()
+        latestRSSIs.removeAll()
+    }
+
+    private func resumePassiveMonitoring() {
+        if activeModeTimer != nil {
+            resetSignalHistory()
+        }
         activeModeTimer?.invalidate()
         activeModeTimer = nil
         scanForPeripherals()
     }
 
-    func resetSignalTimer() {
+    private func resetSignalTimer() {
         signalTimer?.invalidate()
         signalTimer = Timer.scheduledTimer(withTimeInterval: signalTimeout, repeats: false, block: { _ in
-            print("Device is lost")
+            guard self.centralMgr.state == .poweredOn else { return }
             self.lastObservedAt = 0
             self.lastObservedRSSI = nil
+            self.resetSignalHistory()
             self.delegate?.updateRSSI(rssi: nil, active: false)
             if self.presence {
+                os_log("Device lost without valid RSSI", log: proximityLog)
                 self.presence = false
                 self.delegate?.updatePresence(presence: self.presence, reason: "lost")
             }
@@ -286,20 +321,27 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             if activeModeTimer == nil {
                 scanForPeripherals()
             }
+            connectKnownMonitoredPeripheral()
             powerWarn = false
         case .poweredOff:
             print("Bluetooth powered off")
             presence = false
+            fallthrough
+        default:
             lastObservedAt = 0
             lastObservedRSSI = nil
+            connectionTimer?.invalidate()
+            connectionTimer = nil
+            monitoredPeripheral = nil
+            resetSignalHistory()
+            resumePassiveMonitoring()
             signalTimer?.invalidate()
             signalTimer = nil
-            if powerWarn {
+            delegate?.updateRSSI(rssi: nil, active: false)
+            if central.state == .poweredOff, powerWarn {
                 powerWarn = false
                 delegate?.bluetoothPowerWarn()
             }
-        default:
-            break
         }
     }
     
@@ -314,37 +356,30 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         return Int(mean)
     }
 
-    func updateMonitoredPeripheral(_ rssi: Int) {
+    private func updateMonitoredPeripheral(_ rssi: Int) {
         lastObservedAt = Date().timeIntervalSince1970
         lastObservedRSSI = rssi
-        // print(String(format: "rssi: %d", rssi))
         if rssi >= (unlockRSSI == UNLOCK_DISABLED ? lockRSSI : unlockRSSI) && !presence {
-            print("Device is close")
+            os_log("Device close at %{public}ld dBm", log: proximityLog, rssi)
             presence = true
+            resetSignalHistory()
             delegate?.updatePresence(presence: presence, reason: "close")
-            latestRSSIs.removeAll() // Avoid bouncing
         }
 
         let estimatedRSSI = getEstimatedRSSI(rssi: rssi)
         delegate?.updateRSSI(rssi: estimatedRSSI, active: activeModeTimer != nil)
-
-        if estimatedRSSI >= (lockRSSI == LOCK_DISABLED ? unlockRSSI : lockRSSI) {
-            if let timer = proximityTimer {
-                timer.invalidate()
-                print("Proximity timer canceled")
-                proximityTimer = nil
-            }
-        } else if presence && proximityTimer == nil {
-            proximityTimer = Timer.scheduledTimer(withTimeInterval: proximityTimeout, repeats: false, block: { _ in
-                print("Device is away")
-                self.presence = false
-                self.delegate?.updatePresence(presence: self.presence, reason: "away")
-                self.proximityTimer = nil
-            })
-            RunLoop.main.add(proximityTimer!, forMode: .common)
-            print("Proximity timer started")
-        }
         resetSignalTimer()
+        let threshold = lockRSSI == LOCK_DISABLED ? unlockRSSI : lockRSSI
+        let active = activeModeTimer != nil
+        os_log("RSSI %{public}ld dBm, average %{public}ld dBm, active %{public}d",
+               log: proximityLog, type: .debug, rssi, estimatedRSSI, active ? 1 : 0)
+        if presence, weakSignalDelay.update(rssi: rssi, average: estimatedRSSI, threshold: threshold,
+                                             now: ProcessInfo.processInfo.systemUptime, delay: proximityTimeout) {
+            os_log("Device away: RSSI %{public}ld dBm, average %{public}ld dBm, threshold %{public}ld dBm",
+                   log: proximityLog, rssi, estimatedRSSI, threshold)
+            presence = false
+            delegate?.updatePresence(presence: false, reason: "away")
+        }
     }
 
     func resetScanTimer(device: Device) {
@@ -362,19 +397,29 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
-    func connectMonitoredPeripheral() {
+    private func connectKnownMonitoredPeripheral() {
+        guard !passiveMode, centralMgr.state == .poweredOn,
+              monitoredPeripheral == nil, let monitoredUUID else { return }
+        monitoredPeripheral = centralMgr.retrievePeripherals(withIdentifiers: [monitoredUUID]).first
+        connectMonitoredPeripheral()
+    }
+
+    private func connectMonitoredPeripheral() {
         guard centralMgr.state == .poweredOn, let p = monitoredPeripheral else { return }
 
-        // Idk why but this works like a charm when 'didConnect' won't get called.
-        // However, this generates warnings in the log.
-        p.readRSSI()
+        if p.state == .connected {
+            // CoreBluetooth can publish the connected state before delivering didConnect.
+            p.delegate = self
+            p.readRSSI()
+            return
+        }
 
         guard p.state == .disconnected else { return }
         print("Connecting")
         centralMgr.connect(p, options: nil)
         connectionTimer?.invalidate()
         connectionTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false, block: { _ in
-            if p.state == .connecting {
+            if self.centralMgr.state == .poweredOn, p === self.monitoredPeripheral, p.state == .connecting {
                 print("Connection timeout")
                 self.centralMgr.cancelPeripheralConnection(p)
             }
@@ -389,9 +434,10 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                         advertisementData: [String : Any],
                         rssi RSSI: NSNumber)
     {
-        let rssi = RSSI.intValue > 0 ? 0 : RSSI.intValue
+        let rssi = RSSI.intValue
+        guard central.state == .poweredOn, (-127 ... -1).contains(rssi) else { return }
         if let uuid = monitoredUUID {
-            if peripheral.identifier.description == uuid.description {
+            if peripheral.identifier == uuid {
                 if monitoredPeripheral == nil {
                     monitoredPeripheral = peripheral
                 }
@@ -444,7 +490,7 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if scanMode {
             peripheral.discoverServices([DeviceInformation])
         }
-        if peripheral == monitoredPeripheral && !passiveMode {
+        if peripheral === monitoredPeripheral && !passiveMode && peripheral.state == .connected {
             print("Connected")
             connectionTimer?.invalidate()
             connectionTimer = nil
@@ -452,37 +498,44 @@ class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === monitoredPeripheral else { return }
+        resumePassiveMonitoring()
+    }
+
     //MARK:CBCentralManagerDelegate end -
     
     //MARK:- CBPeripheralDelegate start
 
     func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-        guard peripheral == monitoredPeripheral else { return }
-        let rssi = RSSI.intValue > 0 ? 0 : RSSI.intValue
-        //print("readRSSI \(rssi)dBm")
-        updateMonitoredPeripheral(rssi)
-        lastReadAt = Date().timeIntervalSince1970
+        guard error == nil, centralMgr.state == .poweredOn, !passiveMode,
+              peripheral === monitoredPeripheral, peripheral.state == .connected else { return }
+        let rssi = RSSI.intValue
+        guard (-127 ... -1).contains(rssi) else { return }
+        lastReadAt = ProcessInfo.processInfo.systemUptime
 
-        if activeModeTimer == nil && !passiveMode {
+        if activeModeTimer == nil {
             print("Entering active mode")
+            resetSignalHistory()
             if !scanMode {
                 centralMgr.stopScan()
             }
             activeModeTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true, block: { _ in
-                if Date().timeIntervalSince1970 > self.lastReadAt + 10 {
+                if self.centralMgr.state != .poweredOn || ProcessInfo.processInfo.systemUptime >= self.lastReadAt + 10 {
                     print("Falling back to passive mode")
-                    self.centralMgr.cancelPeripheralConnection(peripheral)
-                    self.activeModeTimer?.invalidate()
-                    self.activeModeTimer = nil
-                    self.scanForPeripherals()
+                    if self.centralMgr.state == .poweredOn {
+                        self.centralMgr.cancelPeripheralConnection(peripheral)
+                    }
+                    self.resumePassiveMonitoring()
                 } else if peripheral.state == .connected {
                     peripheral.readRSSI()
                 } else {
-                    self.connectMonitoredPeripheral()
+                    self.resumePassiveMonitoring()
                 }
             })
             RunLoop.main.add(activeModeTimer!, forMode: .common)
         }
+        updateMonitoredPeripheral(rssi)
     }
 
     func peripheral(_ peripheral: CBPeripheral,

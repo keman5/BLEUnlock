@@ -1,4 +1,5 @@
 import Cocoa
+import OSLog
 import Quartz
 import ServiceManagement
 
@@ -244,6 +245,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
             deferredAutoLockReason = reason
             return
         }
+        os_log("Requesting auto-lock (%{public}@)", log: proximityLog, reason)
         pauseNowPlaying()
         lockOrSaveScreen()
         notifyUser(reason)
@@ -301,11 +303,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         guard !self.prefs.bool(forKey: "wakeWithoutUnlocking") else { return }
 
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false, block: { _ in
-            guard self.ble.presence else { return }
-            guard self.isScreenLocked() else { return }
+            guard self.ble.presence, !self.manualLock, !self.systemSleep, !self.displaySleep,
+                  self.isScreenLocked() else { return }
+            guard AXIsProcessTrusted() else {
+                os_log("Auto-unlock blocked: Accessibility permission is required", log: proximityLog, type: .error)
+                return
+            }
+            if #available(macOS 10.15, *), !CGPreflightPostEventAccess() {
+                os_log("Auto-unlock blocked: macOS does not allow keyboard events", log: proximityLog, type: .error)
+                return
+            }
             guard let password = self.fetchPassword(warn: true) else { return }
             
-            print("Entering password")
+            os_log("Submitting credentials for proximity unlock", log: proximityLog)
             self.unlockedAt = Date().timeIntervalSince1970
             self.fakeKeyStrokes(password)
             self.playNowPlaying()
@@ -686,6 +696,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         
         var item: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if warn && status != errSecSuccess {
+            os_log("Auto-unlock blocked: Keychain lookup returned %{public}d", log: proximityLog, type: .error, status)
+        }
         if (status == errSecItemNotFound) {
             print("Password is not stored")
             if warn {
@@ -923,14 +936,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
 
     func checkAccessibility() {
         let key = kAXTrustedCheckOptionPrompt.takeRetainedValue() as String
-        if (!AXIsProcessTrustedWithOptions([key: true] as CFDictionary)) {
-            // Sometimes Prompt option above doesn't work.
-            // Actually trying to send key may open that dialog.
-            let src = CGEventSource(stateID: .hidSystemState)
-            // "Fn" key down and up
-            CGEvent(keyboardEventSource: src, virtualKey: 63, keyDown: true)?.post(tap: .cghidEventTap)
-            CGEvent(keyboardEventSource: src, virtualKey: 63, keyDown: false)?.post(tap: .cghidEventTap)
+        let trusted = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        let canPostEvents: Bool
+        if #available(macOS 10.15, *) {
+            canPostEvents = CGPreflightPostEventAccess()
+        } else {
+            canPostEvents = trusted
         }
+        os_log("Auto-unlock permission: Accessibility %{public}d, keyboard events %{public}d",
+               log: proximityLog, trusted ? 1 : 0, canPostEvents ? 1 : 0)
     }
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
@@ -946,11 +960,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
             pausePeriods = periods.filter(\.isValid)
         }
         refreshPauseSchedule()
-        if let str = prefs.string(forKey: "device") {
-            if let uuid = UUID(uuidString: str) {
-                monitorDevice(uuid: uuid)
-            }
-        }
         let lockRSSI = prefs.integer(forKey: "lockRSSI")
         if lockRSSI != 0 {
             ble.lockRSSI = lockRSSI
@@ -971,6 +980,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVa
         let lockDelay = prefs.integer(forKey: "lockDelay")
         if lockDelay != 0 {
             ble.proximityTimeout = Double(lockDelay)
+        }
+        if let str = prefs.string(forKey: "device"), let uuid = UUID(uuidString: str) {
+            monitorDevice(uuid: uuid)
         }
 
         NSUserNotificationCenter.default.delegate = self
